@@ -1,0 +1,64 @@
+# نگه‌داری پروژه رایگان سوپابیس + پشتیبان هفتگی رمزشده
+# Secrets موردنیاز (GitHub repo ← Settings ← Secrets ← Actions):
+#   SUPABASE_URL           آدرس پروژه (https://xxxx.supabase.co)
+#   SUPABASE_SERVICE_ROLE  کلید service_role (فقط در همین سکرت — هرگز در کلاینت)
+#   SUPABASE_DB_URL        رشته اتصال مستقیم Postgres (برای pg_dump)
+#   BACKUP_PASSPHRASE      عبارت عبور قوی برای رمزنگاری پشتیبان (حداقل ۱۶ نویسه)
+name: cloud-maintenance
+
+on:
+  schedule:
+    - cron: '23 4 * * *'    # هر روز — جلوگیری از تعلیق پروژه بی‌فعالیت
+    - cron: '41 5 * * 5'    # هر جمعه — پشتیبان هفتگی
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 4 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping database (keep free project active)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE }}
+        run: |
+          # کلیدهای جدید (sb_secret…) فقط در apikey؛ کلید قدیمی JWT به Bearer هم نیاز دارد
+          AUTH_ARGS=()
+          case "$SERVICE_KEY" in eyJ*) AUTH_ARGS=(-H "Authorization: Bearer $SERVICE_KEY") ;; esac
+          curl -fsS -X POST "$SUPABASE_URL/rest/v1/keepalive" \
+            -H "apikey: $SERVICE_KEY" \
+            "${AUTH_ARGS[@]}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            -d "{\"note\": \"scheduled keepalive $(date -u +%FT%TZ)\"}"
+
+  weekly-backup:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * 5'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dump database
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client > /dev/null
+          pg_dump "$SUPABASE_DB_URL" --no-owner --no-privileges | gzip > backup.sql.gz
+      - name: Encrypt backup (AES-256-CBC, PBKDF2 600k)
+        env:
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 \
+            -in backup.sql.gz -out backup.sql.gz.enc -pass env:PASS
+          shred -u backup.sql.gz
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-backup-${{ github.run_number }}
+          path: backup.sql.gz.enc
+          retention-days: 90
+
+# بازیابی پشتیبان:
+#   openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -in backup.sql.gz.enc -out backup.sql.gz -pass env:PASS
+#   gunzip backup.sql.gz && psql "$SUPABASE_DB_URL" < backup.sql

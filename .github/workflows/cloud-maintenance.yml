@@ -1,1 +1,61 @@
+# نگه‌داری پروژه رایگان سوپابیس + پشتیبان هفتگی رمزشده
+name: cloud-maintenance
 
+on:
+  schedule:
+    - cron: '23 4 * * *'
+    - cron: '41 5 * * 5'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '23 4 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping database (keep free project active)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE }}
+        run: |
+          AUTH_ARGS=()
+          case "$SERVICE_KEY" in eyJ*) AUTH_ARGS=(-H "Authorization: Bearer $SERVICE_KEY") ;; esac
+          curl -fsS -X POST "$SUPABASE_URL/rest/v1/keepalive" \
+            -H "apikey: $SERVICE_KEY" \
+            "${AUTH_ARGS[@]}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: return=minimal" \
+            -d "{\"note\": \"scheduled keepalive $(date -u +%FT%TZ)\"}"
+
+  weekly-backup:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 5 * * 5'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dump database
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client > /dev/null
+          echo "db url scheme: $(echo "$SUPABASE_DB_URL" | cut -d: -f1)"
+          pg_dump "$SUPABASE_DB_URL" --no-owner --no-privileges > backup.sql
+          echo "raw dump bytes: $(stat -c%s backup.sql)"
+          echo "CREATE TABLE count: $(grep -c 'CREATE TABLE' backup.sql || true)"
+          gzip -c backup.sql > backup.sql.gz
+          echo "gzip bytes: $(stat -c%s backup.sql.gz)"
+          shred -u backup.sql
+      - name: Encrypt backup (AES-256-CBC, PBKDF2 600k)
+        env:
+          PASS: ${{ secrets.BACKUP_PASSPHRASE }}
+        run: |
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 600000 \
+            -in backup.sql.gz -out backup.sql.gz.enc -pass env:PASS
+          shred -u backup.sql.gz
+      - name: Upload encrypted artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-backup-${{ github.run_number }}
+          path: backup.sql.gz.enc
+          retention-days: 90
